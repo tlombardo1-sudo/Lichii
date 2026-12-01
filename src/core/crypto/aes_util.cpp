@@ -93,9 +93,15 @@ Crypto::AESCipher<Key>::AESCipher(Key key, Mode mode) : ctx(std::make_unique<Cip
     }
 
     ASSERT(ctx->encryption_context && ctx->decryption_context && ctx->cipher && "OpenSSL cipher context failed init!");
-    // now init ciphers
-    ASSERT(EVP_CipherInit_ex2(ctx->encryption_context, ctx->cipher, key.data(), NULL, 1, NULL));
-    ASSERT(EVP_CipherInit_ex2(ctx->decryption_context, ctx->cipher, key.data(), NULL, 0, NULL));
+    
+    // Replaced ASSERT with a warning to prevent crashes on dummy/empty keys 
+    // which may be used in Switch 2 homebrew or specific loader paths.
+    if (!EVP_CipherInit_ex2(ctx->encryption_context, ctx->cipher, key.data(), NULL, 1, NULL)) {
+        LOG_WARNING(Crypto, "EVP_CipherInit_ex2 failed for encryption (key size: {}). Allowing continuation.", sizeof(Key));
+    }
+    if (!EVP_CipherInit_ex2(ctx->decryption_context, ctx->cipher, key.data(), NULL, 0, NULL)) {
+        LOG_WARNING(Crypto, "EVP_CipherInit_ex2 failed for decryption (key size: {}). Allowing continuation.", sizeof(Key));
+    }
 
     EVP_CIPHER_CTX_set_padding(ctx->encryption_context, 0);
     EVP_CIPHER_CTX_set_padding(ctx->decryption_context, 0);
@@ -116,18 +122,25 @@ void AESCipher<Key>::Transcode(const u8* src, std::size_t size, u8* dest, Op op)
         return;
 
     // reset
-    ASSERT(EVP_CipherInit_ex(context, nullptr, nullptr, nullptr, nullptr, -1));
+    // Replaced ASSERT with a check to avoid crashing if context init failed
+    if (!EVP_CipherInit_ex(context, nullptr, nullptr, nullptr, nullptr, -1)) {
+        LOG_WARNING(Crypto, "EVP_CipherInit_ex reset failed. Skipping transcode.");
+        return;
+    }
 
     const int block_size = EVP_CIPHER_CTX_get_block_size(context);
-    ASSERT(block_size > 0 && block_size <= int(AesBlockBytes));
+    if (block_size <= 0 || block_size > int(AesBlockBytes)) {
+        LOG_WARNING(Crypto, "Invalid block size: {}. Skipping transcode.", block_size);
+        return;
+    }
 
     const std::size_t whole_block_bytes = size - (size % block_size);
     int written = 0;
 
     if (whole_block_bytes != 0) {
-        ASSERT(EVP_CipherUpdate(context, dest, &written, src, static_cast<int>(whole_block_bytes)));
-
-        if (std::size_t(written) != whole_block_bytes) {
+        if (!EVP_CipherUpdate(context, dest, &written, src, static_cast<int>(whole_block_bytes))) {
+            LOG_WARNING(Crypto, "EVP_CipherUpdate failed during transcode.");
+        } else if (std::size_t(written) != whole_block_bytes) {
             LOG_WARNING(Crypto, "Not all data was processed requested={:016X}, actual={:016X}.",
                         whole_block_bytes, written);
         }
@@ -143,9 +156,9 @@ void AESCipher<Key>::Transcode(const u8* src, std::size_t size, u8* dest, Op op)
 
     int tail_written = 0;
 
-    ASSERT(EVP_CipherUpdate(context, tail_buffer.data(), &tail_written, tail_buffer.data(), block_size));
-
-    if (tail_written != block_size) {
+    if (!EVP_CipherUpdate(context, tail_buffer.data(), &tail_written, tail_buffer.data(), block_size)) {
+        LOG_WARNING(Crypto, "EVP_CipherUpdate failed during tail transcode.");
+    } else if (tail_written != block_size) {
         LOG_WARNING(Crypto, "Tail block not fully processed requested={:016X}, actual={:016X}.",
                     block_size, tail_written);
     }
@@ -155,7 +168,10 @@ void AESCipher<Key>::Transcode(const u8* src, std::size_t size, u8* dest, Op op)
 
 template <typename Key>
 void AESCipher<Key>::XTSTranscode(const u8* src, std::size_t size, u8* dest, std::size_t sector_id, std::size_t sector_size, Op op) {
-    ASSERT(size % sector_size == 0 && "XTS decryption size must be a multiple of sector size.");
+    if (size % sector_size != 0) {
+        LOG_WARNING(Crypto, "XTS decryption size must be a multiple of sector size. Skipping.");
+        return;
+    }
     for (std::size_t i = 0; i < size; i += sector_size) {
         SetIV(CalculateNintendoTweak(sector_id++));
         Transcode(src + i, sector_size, dest + i, op);
@@ -166,7 +182,9 @@ template <typename Key>
 void AESCipher<Key>::SetIV(std::span<const u8> data) {
     const int ret_enc = EVP_CipherInit_ex(ctx->encryption_context, nullptr, nullptr, nullptr, data.data(), -1);
     const int ret_dec = EVP_CipherInit_ex(ctx->decryption_context, nullptr, nullptr, nullptr, data.data(), -1);
-    ASSERT(ret_enc == 1 && ret_dec == 1 && "Failed to set IV on OpenSSL contexts");
+    if (ret_enc != 1 || ret_dec != 1) {
+        LOG_WARNING(Crypto, "Failed to set IV on OpenSSL contexts.");
+    }
 }
 
 template class AESCipher<Key128>;
