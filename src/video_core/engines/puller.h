@@ -83,7 +83,10 @@ public:
 private:
     static constexpr std::size_t NUM_REGS = 0x800;
     struct Regs {
-        static constexpr size_t NUM_REGS = 0x40;
+        // CRITICAL FIX: Removed the inner `static constexpr size_t NUM_REGS = 0x40;`
+        // That inner definition was shadowing the outer one, making reg_array only 64 
+        // elements long. This caused out-of-bounds memory corruption when the guest 
+        // accessed registers >= 0x40 (like acquire_mode at 0x100).
 
         union {
             struct {
@@ -120,7 +123,7 @@ private:
                 u32 acquire_timeout;
                 u32 acquire_value;
             };
-            std::array<u32, NUM_REGS> reg_array;
+            std::array<u32, NUM_REGS> reg_array; // Now correctly uses the outer 0x800 size
         };
     } regs{};
 
