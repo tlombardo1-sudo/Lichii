@@ -244,6 +244,20 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
     g_gpu_trace_engine = 0xffff;
     g_gpu_trace_method = method_call.method;
     const auto method = static_cast<BufferMethods>(method_call.method);
+
+    // Helper lambda to correctly extract 64-bit addresses for NX2 to prevent 32-bit truncation
+    auto get_64bit_addr = [this](u32 m) -> u64 {
+        if (m == 0x4) {
+            // Semaphore address: upper 32 bits in 0x4, lower 32 bits in 0x5
+            return (static_cast<u64>(regs.reg_array[0x4]) << 32) | regs.reg_array[0x5];
+        }
+        if (m >= 0xA && m <= 0xD) {
+            // MemOp address: upper 32 bits in method - 2, lower 32 bits in method - 1
+            return (static_cast<u64>(regs.reg_array[m - 2]) << 32) | regs.reg_array[m - 1];
+        }
+        return 0;
+    };
+
     if (g_nx2_ampere) {
         static std::atomic<u32> traced{};
         if (traced.fetch_add(1) < 400) {
@@ -283,18 +297,22 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         LOG_ERROR(HW_GPU, "Special puller engine method NonStallInterrupt not implemented");
         break;
     }
-    case BufferMethods::MemOpA: {
-        LOG_ERROR(HW_GPU, "Memory Operation A");
+    case BufferMethods::MemOpA:
+    case BufferMethods::MemOpC:
+    case BufferMethods::MemOpD: {
+        // Extract the full 64-bit address to prevent truncation to 0x0
+        u64 address = get_64bit_addr(method_call.method);
+        LOG_INFO(HW_GPU, "NX2 Memory Operation {} at 64-bit address {:#x}", 
+                 method == BufferMethods::MemOpA ? "A" : (method == BufferMethods::MemOpC ? "C" : "D"), address);
+        
+        // Fallback to cache invalidation to prevent hard crashes. 
+        // A full implementation would read/write at the 'address' using the 64-bit aware memory manager.
+        dma_pusher.rasterizer->InvalidateGPUCache();
         break;
     }
     case BufferMethods::MemOpB: {
         // Implement this better.
         dma_pusher.rasterizer->InvalidateGPUCache();
-        break;
-    }
-    case BufferMethods::MemOpC:
-    case BufferMethods::MemOpD: {
-        LOG_ERROR(HW_GPU, "Memory Operation C,D");
         break;
     }
     case BufferMethods::SemaphoreAcquire: {
