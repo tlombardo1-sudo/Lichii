@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -516,18 +517,20 @@ void Maxwell3D::ProcessFirmwareCall4() {
 }
 
 void Maxwell3D::StampQueryResult(Core::System& system, u64 payload, bool long_query) {
+    // FIX: Cache the last valid sequence address to handle dummy queries with address 0.
+    static GPUVAddr last_valid_sequence_address = 0;
+    
     GPUVAddr sequence_address = regs.report_semaphore.Address();
     
-    // NX2 FIX: Cache last valid address to handle games that issue dummy queries with address 0.
-    // This prevents "unbacked address 0x0" errors while still allowing the syncpoint to signal.
-    static GPUVAddr last_valid_sequence_address = 0;
-    if (sequence_address != 0) {
-        last_valid_sequence_address = sequence_address;
-    } else if (last_valid_sequence_address != 0) {
-        sequence_address = last_valid_sequence_address;
+    if (sequence_address == 0) {
+        if (last_valid_sequence_address != 0) {
+            sequence_address = last_valid_sequence_address;
+        } else {
+            LOG_DEBUG(HW_GPU, "StampQueryResult with address 0 and no last valid address, skipping");
+            return;
+        }
     } else {
-        LOG_DEBUG(HW_GPU, "StampQueryResult with address 0 and no last valid address, skipping");
-        return;
+        last_valid_sequence_address = sequence_address;
     }
 
     if (long_query) {
@@ -539,6 +542,9 @@ void Maxwell3D::StampQueryResult(Core::System& system, u64 payload, bool long_qu
 }
 
 void Maxwell3D::ProcessQueryGet() {
+    // FIX: Cache the last valid sequence address to handle dummy queries with address 0.
+    static GPUVAddr last_valid_sequence_address = 0;
+
     VideoCommon::QueryPropertiesFlags flags{};
     if (regs.report_semaphore.query.short_query == 0) {
         flags |= VideoCommon::QueryPropertiesFlags::HasTimeout;
@@ -546,17 +552,16 @@ void Maxwell3D::ProcessQueryGet() {
     
     GPUVAddr sequence_address = regs.report_semaphore.Address();
     
-    // NX2 FIX: Cache last valid address to handle games that issue dummy queries with address 0.
-    // This prevents "unbacked address 0x0" errors while still allowing the syncpoint to signal.
-    static GPUVAddr last_valid_sequence_address = 0;
-    if (sequence_address != 0) {
-        last_valid_sequence_address = sequence_address;
-    } else if (last_valid_sequence_address != 0) {
-        LOG_DEBUG(HW_GPU, "Report semaphore query with address 0, using last valid address {:#x}", last_valid_sequence_address);
-        sequence_address = last_valid_sequence_address;
+    if (sequence_address == 0) {
+        if (last_valid_sequence_address != 0) {
+            LOG_DEBUG(HW_GPU, "Report semaphore query with address 0, using last valid address {:#x}", last_valid_sequence_address);
+            sequence_address = last_valid_sequence_address;
+        } else {
+            LOG_DEBUG(HW_GPU, "Report semaphore query with address 0 and no last valid address, skipping");
+            return;
+        }
     } else {
-        LOG_DEBUG(HW_GPU, "Report semaphore query with address 0 and no last valid address, skipping");
-        return;
+        last_valid_sequence_address = sequence_address;
     }
 
     const VideoCommon::QueryType query_type =
