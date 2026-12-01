@@ -33,6 +33,7 @@ struct CipherContext {
     EVP_CIPHER_CTX* encryption_context = nullptr;
     EVP_CIPHER_CTX* decryption_context = nullptr;
     EVP_CIPHER* cipher = nullptr;
+    bool cipher_valid = true; // NEW: Track if the cipher initialized successfully
 };
 
 static inline const std::string GetCipherName(Mode mode, u32 key_size) {
@@ -80,7 +81,6 @@ static EVP_CIPHER *GetCipher(Mode mode, u32 key_size) {
     return nullptr;
 }
 
-// TODO: WHY TEMPLATE???????
 template <typename Key>
 Crypto::AESCipher<Key>::AESCipher(Key key, Mode mode) : ctx(std::make_unique<CipherContext>()) {
     ctx->encryption_context = EVP_CIPHER_CTX_new();
@@ -94,17 +94,19 @@ Crypto::AESCipher<Key>::AESCipher(Key key, Mode mode) : ctx(std::make_unique<Cip
 
     ASSERT(ctx->encryption_context && ctx->decryption_context && ctx->cipher && "OpenSSL cipher context failed init!");
     
-    // Replaced ASSERT with a warning to prevent crashes on dummy/empty keys 
-    // which may be used in Switch 2 homebrew or specific loader paths.
-    if (!EVP_CipherInit_ex2(ctx->encryption_context, ctx->cipher, key.data(), NULL, 1, NULL)) {
-        LOG_WARNING(Crypto, "EVP_CipherInit_ex2 failed for encryption (key size: {}). Allowing continuation.", sizeof(Key));
-    }
-    if (!EVP_CipherInit_ex2(ctx->decryption_context, ctx->cipher, key.data(), NULL, 0, NULL)) {
-        LOG_WARNING(Crypto, "EVP_CipherInit_ex2 failed for decryption (key size: {}). Allowing continuation.", sizeof(Key));
-    }
+    // Attempt to initialize the cipher. If it fails (e.g., due to missing/invalid keys for 
+    // already-decrypted NX2 dumps), we mark it as invalid and fall back to passthrough (memcpy).
+    int enc_ret = EVP_CipherInit_ex2(ctx->encryption_context, ctx->cipher, key.data(), NULL, 1, NULL);
+    int dec_ret = EVP_CipherInit_ex2(ctx->decryption_context, ctx->cipher, key.data(), NULL, 0, NULL);
 
-    EVP_CIPHER_CTX_set_padding(ctx->encryption_context, 0);
-    EVP_CIPHER_CTX_set_padding(ctx->decryption_context, 0);
+    if (enc_ret != 1 || dec_ret != 1) {
+        LOG_WARNING(Crypto, "EVP_CipherInit_ex2 failed (key size: {}). Cipher will act as a passthrough (memcpy) for plaintext data.", sizeof(Key));
+        ctx->cipher_valid = false;
+    } else {
+        ctx->cipher_valid = true;
+        EVP_CIPHER_CTX_set_padding(ctx->encryption_context, 0);
+        EVP_CIPHER_CTX_set_padding(ctx->decryption_context, 0);
+    }
 }
 
 template <typename Key>
@@ -116,13 +118,19 @@ AESCipher<Key>::~AESCipher() {
 
 template <typename Key>
 void AESCipher<Key>::Transcode(const u8* src, std::size_t size, u8* dest, Op op) const {
-    auto* const context = op == Op::Encrypt ? ctx->encryption_context : ctx->decryption_context;
-
     if (size == 0)
         return;
 
+    // FIX: If the cipher is invalid (e.g., missing keys), just copy the data. 
+    // This allows already-decrypted dumps to load correctly without corruption.
+    if (!ctx->cipher_valid) {
+        std::memcpy(dest, src, size);
+        return;
+    }
+
+    auto* const context = op == Op::Encrypt ? ctx->encryption_context : ctx->decryption_context;
+
     // reset
-    // Replaced ASSERT with a check to avoid crashing if context init failed
     if (!EVP_CipherInit_ex(context, nullptr, nullptr, nullptr, nullptr, -1)) {
         LOG_WARNING(Crypto, "EVP_CipherInit_ex reset failed. Skipping transcode.");
         return;
@@ -172,6 +180,13 @@ void AESCipher<Key>::XTSTranscode(const u8* src, std::size_t size, u8* dest, std
         LOG_WARNING(Crypto, "XTS decryption size must be a multiple of sector size. Skipping.");
         return;
     }
+    
+    // FIX: Passthrough for invalid cipher
+    if (!ctx->cipher_valid) {
+        std::memcpy(dest, src, size);
+        return;
+    }
+
     for (std::size_t i = 0; i < size; i += sector_size) {
         SetIV(CalculateNintendoTweak(sector_id++));
         Transcode(src + i, sector_size, dest + i, op);
@@ -180,6 +195,9 @@ void AESCipher<Key>::XTSTranscode(const u8* src, std::size_t size, u8* dest, std
 
 template <typename Key>
 void AESCipher<Key>::SetIV(std::span<const u8> data) {
+    if (!ctx->cipher_valid) {
+        return; // Nothing to set if we are just passing through
+    }
     const int ret_enc = EVP_CipherInit_ex(ctx->encryption_context, nullptr, nullptr, nullptr, data.data(), -1);
     const int ret_dec = EVP_CipherInit_ex(ctx->decryption_context, nullptr, nullptr, nullptr, data.data(), -1);
     if (ret_enc != 1 || ret_dec != 1) {
