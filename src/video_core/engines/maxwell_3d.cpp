@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
-
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -517,14 +516,18 @@ void Maxwell3D::ProcessFirmwareCall4() {
 }
 
 void Maxwell3D::StampQueryResult(Core::System& system, u64 payload, bool long_query) {
-    // FIX: Ensure 64-bit address for NX2 report semaphores
     GPUVAddr sequence_address = regs.report_semaphore.Address();
-    if (g_nx2_ampere && (sequence_address >> 32) == 0) {
-        // Attempt to grab the high 32 bits from the adjacent register if the low part is all we have.
-        // NOTE: Verify the exact register index for the high 32 bits in your maxwell_3d.h!
-        // It is often 0x6c3 or part of a 64-bit raw field.
-        u32 high_addr = regs.reg_array[0x6c3]; 
-        sequence_address = (static_cast<GPUVAddr>(high_addr) << 32) | (sequence_address & 0xFFFFFFFF);
+    
+    // NX2 FIX: Cache last valid address to handle games that issue dummy queries with address 0.
+    // This prevents "unbacked address 0x0" errors while still allowing the syncpoint to signal.
+    static GPUVAddr last_valid_sequence_address = 0;
+    if (sequence_address != 0) {
+        last_valid_sequence_address = sequence_address;
+    } else if (last_valid_sequence_address != 0) {
+        sequence_address = last_valid_sequence_address;
+    } else {
+        LOG_DEBUG(HW_GPU, "StampQueryResult with address 0 and no last valid address, skipping");
+        return;
     }
 
     if (long_query) {
@@ -541,20 +544,26 @@ void Maxwell3D::ProcessQueryGet() {
         flags |= VideoCommon::QueryPropertiesFlags::HasTimeout;
     }
     
-    // FIX: Ensure 64-bit address for NX2 report semaphores
     GPUVAddr sequence_address = regs.report_semaphore.Address();
-    if (g_nx2_ampere && (sequence_address >> 32) == 0) {
-        // Attempt to grab the high 32 bits from the adjacent register if the low part is all we have.
-        // NOTE: Verify the exact register index for the high 32 bits in your maxwell_3d.h!
-        // It is often 0x6c3 or part of a 64-bit raw field.
-        u32 high_addr = regs.reg_array[0x6c3]; 
-        sequence_address = (static_cast<GPUVAddr>(high_addr) << 32) | (sequence_address & 0xFFFFFFFF);
+    
+    // NX2 FIX: Cache last valid address to handle games that issue dummy queries with address 0.
+    // This prevents "unbacked address 0x0" errors while still allowing the syncpoint to signal.
+    static GPUVAddr last_valid_sequence_address = 0;
+    if (sequence_address != 0) {
+        last_valid_sequence_address = sequence_address;
+    } else if (last_valid_sequence_address != 0) {
+        LOG_DEBUG(HW_GPU, "Report semaphore query with address 0, using last valid address {:#x}", last_valid_sequence_address);
+        sequence_address = last_valid_sequence_address;
+    } else {
+        LOG_DEBUG(HW_GPU, "Report semaphore query with address 0 and no last valid address, skipping");
+        return;
     }
 
     const VideoCommon::QueryType query_type =
         static_cast<VideoCommon::QueryType>(regs.report_semaphore.query.report.Value());
     const u32 payload = regs.report_semaphore.payload;
     const u32 subreport = regs.report_semaphore.query.sub_report;
+    
     if (g_nx2_ampere) {
         static std::atomic<u32> traced{};
         if (traced.fetch_add(1) < 40) {
@@ -563,6 +572,7 @@ void Maxwell3D::ProcessQueryGet() {
                      payload, static_cast<u32>(regs.report_semaphore.query.short_query.Value()));
         }
     }
+    
     switch (regs.report_semaphore.query.operation) {
     case Regs::ReportSemaphore::Operation::Release:
         if (regs.report_semaphore.query.short_query != 0) {
@@ -584,7 +594,7 @@ void Maxwell3D::ProcessQueryGet() {
     default:
         UNIMPLEMENTED_MSG("Unknown query operation");
         break;
-a    }
+    }
 }
 
 void Maxwell3D::ProcessQueryCondition() {
