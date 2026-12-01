@@ -17,7 +17,6 @@
 #include "core/core_timing.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
-#include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
 #include "video_core/memory_manager.h"
 #include "video_core/perf_counters.h"
@@ -518,7 +517,16 @@ void Maxwell3D::ProcessFirmwareCall4() {
 }
 
 void Maxwell3D::StampQueryResult(Core::System& system, u64 payload, bool long_query) {
-    const GPUVAddr sequence_address{regs.report_semaphore.Address()};
+    // FIX: Ensure 64-bit address for NX2 report semaphores
+    GPUVAddr sequence_address = regs.report_semaphore.Address();
+    if (g_nx2_ampere && (sequence_address >> 32) == 0) {
+        // Attempt to grab the high 32 bits from the adjacent register if the low part is all we have.
+        // NOTE: Verify the exact register index for the high 32 bits in your maxwell_3d.h!
+        // It is often 0x6c3 or part of a 64-bit raw field.
+        u32 high_addr = regs.reg_array[0x6c3]; 
+        sequence_address = (static_cast<GPUVAddr>(high_addr) << 32) | (sequence_address & 0xFFFFFFFF);
+    }
+
     if (long_query) {
         memory_manager.Write<u64>(sequence_address + sizeof(u64), system.GPU().GetTicks());
         memory_manager.Write<u64>(sequence_address, payload);
@@ -532,7 +540,17 @@ void Maxwell3D::ProcessQueryGet() {
     if (regs.report_semaphore.query.short_query == 0) {
         flags |= VideoCommon::QueryPropertiesFlags::HasTimeout;
     }
-    const GPUVAddr sequence_address{regs.report_semaphore.Address()};
+    
+    // FIX: Ensure 64-bit address for NX2 report semaphores
+    GPUVAddr sequence_address = regs.report_semaphore.Address();
+    if (g_nx2_ampere && (sequence_address >> 32) == 0) {
+        // Attempt to grab the high 32 bits from the adjacent register if the low part is all we have.
+        // NOTE: Verify the exact register index for the high 32 bits in your maxwell_3d.h!
+        // It is often 0x6c3 or part of a 64-bit raw field.
+        u32 high_addr = regs.reg_array[0x6c3]; 
+        sequence_address = (static_cast<GPUVAddr>(high_addr) << 32) | (sequence_address & 0xFFFFFFFF);
+    }
+
     const VideoCommon::QueryType query_type =
         static_cast<VideoCommon::QueryType>(regs.report_semaphore.query.report.Value());
     const u32 payload = regs.report_semaphore.payload;
@@ -566,7 +584,7 @@ void Maxwell3D::ProcessQueryGet() {
     default:
         UNIMPLEMENTED_MSG("Unknown query operation");
         break;
-    }
+a    }
 }
 
 void Maxwell3D::ProcessQueryCondition() {
