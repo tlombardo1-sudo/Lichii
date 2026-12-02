@@ -742,5 +742,5 @@ void Maxwell3D::SetHLEReplacementAttributeType(u32 bank, u32 offset,
     const u64 key = (static_cast<u64>(bank) << 32) | offset;
     replace_table.emplace(key, name);
 }
-
+"" 
 } // namespace Tegra::Engines
